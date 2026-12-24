@@ -1,0 +1,284 @@
+==============================================================
+SOP: MOUNTING AN AMAZON S3 BUCKET ON A LINUX SERVER
+==============================================================
+Applies : Ubuntu/Debian, RHEL/CentOS/Amazon Linux
+
+--------------------------------------------------------------
+1. PURPOSE AND SCOPE
+--------------------------------------------------------------
+This procedure describes how to mount an S3 bucket as a directory
+on a Linux server so applications and users can read/write objects
+like files. Three methods are covered:
+
+  Method A - s3fs-fuse                 (most flexible, full read/write)
+  Method B - Mountpoint for Amazon S3  (AWS official, fastest reads)
+  Method C - rclone mount              (alternative, caching, multi-cloud)
+
+NOTE: S3 is object storage, not a real filesystem. Do NOT use a mount
+for databases, heavy random writes, or workloads needing file locking.
+
+--------------------------------------------------------------
+2. PREREQUISITES
+--------------------------------------------------------------
+- Root or sudo access on the server
+- An existing S3 bucket (name and region known)
+- Outbound HTTPS (443) access to S3 from the server
+- Credentials: an IAM role (EC2) OR IAM user access keys
+
+Placeholders used below:
+  YOUR-BUCKET = bucket name
+  <region>    = AWS region, e.g. ap-south-1
+  /mnt/s3     = mount point
+
+--------------------------------------------------------------
+3. STEP 1 - IAM PERMISSIONS AND CREDENTIALS (ALL METHODS)
+--------------------------------------------------------------
+3.1 Create an IAM policy (least privilege):
+
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::YOUR-BUCKET"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::YOUR-BUCKET/*"
+    }
+  ]
+}
+
+(For read-only mounts, remove PutObject and DeleteObject.)
+
+3.2 Provide credentials - choose ONE:
+
+  Option 1 (PREFERRED, EC2 only): attach an IAM role with the policy
+  above to the instance. No keys are stored on the server.
+
+  Option 2: IAM user access keys.
+    Keep keys out of shell history and never commit them anywhere.
+
+--------------------------------------------------------------
+4. METHOD A - s3fs-fuse
+--------------------------------------------------------------
+4.1 Install
+
+  Ubuntu/Debian:
+    sudo apt update
+    sudo apt install -y s3fs
+
+  RHEL/CentOS/Amazon Linux:
+    sudo yum install -y epel-release
+    sudo yum install -y s3fs-fuse
+
+4.2 Store credentials (skip if using an IAM role)
+
+    echo "ACCESS_KEY_ID:SECRET_ACCESS_KEY" | sudo tee /etc/passwd-s3fs
+    sudo chmod 600 /etc/passwd-s3fs
+
+4.3 Create the mount point
+
+    sudo mkdir -p /mnt/s3
+
+4.4 (Optional) Allow non-root users access
+    Edit /etc/fuse.conf and uncomment:   user_allow_other
+
+4.5 Test mount manually
+
+  With access keys:
+    sudo s3fs YOUR-BUCKET /mnt/s3 \
+      -o passwd_file=/etc/passwd-s3fs \
+      -o url=https://s3.<region>.amazonaws.com \
+      -o allow_other
+
+  With EC2 IAM role:
+    sudo s3fs YOUR-BUCKET /mnt/s3 -o iam_role=auto -o allow_other
+
+4.6 Verify
+    df -h /mnt/s3
+    ls /mnt/s3
+
+4.7 Make persistent - add this line to /etc/fstab:
+
+  With access keys:
+    YOUR-BUCKET /mnt/s3 fuse.s3fs _netdev,allow_other,passwd_file=/etc/passwd-s3fs,url=https://s3.<region>.amazonaws.com 0 0
+
+  With IAM role:
+    YOUR-BUCKET /mnt/s3 fuse.s3fs _netdev,allow_other,iam_role=auto,url=https://s3.<region>.amazonaws.com 0 0
+
+4.8 Test fstab without rebooting
+    sudo umount /mnt/s3
+    sudo mount -a
+    df -h /mnt/s3
+
+--------------------------------------------------------------
+5. METHOD B - MOUNTPOINT FOR AMAZON S3 (mount-s3)
+--------------------------------------------------------------
+Best for read-heavy workloads. Limited POSIX support: by default no
+overwrite/delete, no appends, no renames, no in-place edits.
+
+5.1 Install
+
+  Ubuntu/Debian (x86_64):
+    wget https://s3.amazonaws.com/mountpoint-s3-release/latest/x86_64/mount-s3.deb
+    sudo apt install -y ./mount-s3.deb
+
+  RHEL/Amazon Linux (x86_64):
+    wget https://s3.amazonaws.com/mountpoint-s3-release/latest/x86_64/mount-s3.rpm
+    sudo yum install -y ./mount-s3.rpm
+
+  For ARM servers, replace x86_64 with arm64.
+
+5.2 Credentials
+    EC2: attach IAM role.  Otherwise run "aws configure" or export
+    AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+
+5.3 Create mount point
+    sudo mkdir -p /mnt/s3
+
+5.4 Mount
+    mount-s3 YOUR-BUCKET /mnt/s3 --region <region>
+
+  Useful flags:
+    --allow-other       let other users access the mount
+    --allow-delete      permit deleting files
+    --allow-overwrite   permit overwriting existing files
+    --read-only         mount read-only
+
+5.5 Verify
+    df -h /mnt/s3
+    ls /mnt/s3
+
+5.6 Make persistent - add this line to /etc/fstab:
+    s3://YOUR-BUCKET /mnt/s3 mount-s3 _netdev,nosuid,nodev,nofail,allow-other 0 0
+
+5.7 Test fstab
+    sudo mount -a
+
+--------------------------------------------------------------
+6. METHOD C - rclone MOUNT (ALTERNATIVE)
+--------------------------------------------------------------
+Good when you want VFS caching or also use other cloud providers.
+
+6.1 Install
+    curl https://rclone.org/install.sh | sudo bash
+  (or: sudo apt install -y rclone  /  sudo yum install -y rclone)
+  Also needs FUSE:  sudo apt install -y fuse3
+
+6.2 Configure remote
+    rclone config
+      n  (new remote)
+      name: s3remote
+      Storage: s3
+      provider: AWS
+      env_auth: true (IAM role) or false (enter keys)
+      region: <region>
+      (accept defaults for the rest)
+
+6.3 Create mount point
+    sudo mkdir -p /mnt/s3
+
+6.4 Mount
+    rclone mount s3remote:YOUR-BUCKET /mnt/s3 \
+      --vfs-cache-mode writes \
+      --allow-other \
+      --daemon
+
+6.5 Verify
+    df -h /mnt/s3
+    ls /mnt/s3
+
+6.6 Make persistent (systemd service)
+  Create /etc/systemd/system/rclone-s3.service:
+
+    [Unit]
+    Description=rclone S3 mount
+    After=network-online.target
+    Wants=network-online.target
+
+    [Service]
+    Type=notify
+    ExecStart=/usr/bin/rclone mount s3remote:YOUR-BUCKET /mnt/s3 \
+      --vfs-cache-mode writes --allow-other
+    ExecStop=/bin/fusermount -u /mnt/s3
+    Restart=on-failure
+
+    [Install]
+    WantedBy=multi-user.target
+
+  Enable and start:
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now rclone-s3
+
+  Note: if the service runs as root with the config in another user's
+  home, pass --config /path/to/rclone.conf in ExecStart.
+  Also ensure "user_allow_other" is set in /etc/fuse.conf.
+
+--------------------------------------------------------------
+7. METHOD COMPARISON
+--------------------------------------------------------------
+Feature            s3fs-fuse     Mountpoint (mount-s3)   rclone mount
+-----------------  ------------  ----------------------  --------------
+Read performance   Moderate      Best                    Good (cached)
+Write/overwrite    Yes           Limited (new files)     Yes (cached)
+Rename/append      Slow/partial  No                      Partial
+POSIX coverage     Partial       Minimal                 Partial
+Local caching      Optional      Optional                Strong (VFS)
+Maintained by      Community     AWS                     Community
+Best for           General use   Read-heavy / analytics  Multi-cloud
+
+--------------------------------------------------------------
+8. UNMOUNT AND ROLLBACK
+--------------------------------------------------------------
+Unmount:
+    sudo umount /mnt/s3
+  If busy:
+    sudo fusermount -u /mnt/s3      (or: sudo umount -l /mnt/s3)
+  Find processes using it:
+    sudo lsof +D /mnt/s3
+
+Rollback:
+  1. Unmount as above.
+  2. Remove the /etc/fstab line (or: sudo systemctl disable --now rclone-s3).
+  3. Remove credentials if no longer needed (/etc/passwd-s3fs).
+  4. Remove the empty mount directory:  sudo rmdir /mnt/s3
+
+--------------------------------------------------------------
+9. TROUBLESHOOTING
+--------------------------------------------------------------
+Symptom                           Likely cause / fix
+--------------------------------  ----------------------------------
+"Transport endpoint is not        Stale mount. Run: sudo umount -l
+ connected"                       /mnt/s3, then remount.
+Access Denied / 403               IAM policy missing actions, wrong
+                                  bucket ARN, or wrong credentials.
+Wrong region / 301 redirect       Set correct region/url option.
+Permission denied for non-root    Add allow_other and enable
+                                  user_allow_other in /etc/fuse.conf.
+Boot hangs or mount missing       Use _netdev and nofail in fstab.
+passwd-s3fs error                 File must be chmod 600 and owned by
+                                  the user running s3fs.
+Debug s3fs                        Run foreground:
+                                  s3fs YOUR-BUCKET /mnt/s3 -o dbglevel=info -f
+Debug mount-s3                    Add --debug to the command.
+Debug rclone                      Add -vv to the command.
+
+--------------------------------------------------------------
+10. BEST PRACTICES
+--------------------------------------------------------------
+- Prefer IAM roles over long-lived access keys.
+- Grant least privilege and scope to a single bucket/prefix.
+- Use read-only mounts wherever writes are not needed.
+- Do not run databases, logs with frequent appends, or lock-dependent
+  apps on an S3 mount.
+- Enable S3 versioning on the bucket to recover from accidental
+  overwrites or deletes.
+- Keep a VPC S3 gateway endpoint for private, cheaper traffic on EC2.
+- Document the bucket, mount point and method used per server.
+
+==============================================================
+END OF DOCUMENT
+==============================================================
